@@ -5,11 +5,18 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from homesure.config import Settings, get_settings
 from homesure.db.repository import DocumentRepository
 from homesure.db.session import make_sessionmaker
 from homesure.store import get_document, load_documents
+
+
+async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
+    """Provide a database session for one request."""
+    async with request.app.state.session_factory() as session:
+        yield session
 
 
 async def get_repo(request: Request) -> AsyncIterator[DocumentRepository]:

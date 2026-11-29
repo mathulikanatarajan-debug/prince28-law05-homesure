@@ -12,9 +12,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from homesure.api.logging_setup import setup_logging
 from homesure.api.middleware import request_id_middleware
-from homesure.api.routes import documents, health
+from homesure.api.routes import documents, health, llm
 from homesure.config import Settings, get_settings
 from homesure.db.session import make_engine, make_sessionmaker
+from homesure.llm.gateway import LLMGateway
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         engine = make_engine(settings)
         app.state.engine = engine
         app.state.session_factory = make_sessionmaker(engine)
+        app.state.llm_gateway = LLMGateway(settings)
 
         try:
             try:
@@ -36,62 +38,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     app.state.documents = json.load(file)
             except (OSError, json.JSONDecodeError):
                 app.state.documents = None
-                logger.exception("Could not load records from %s", settings.data_file)
+                logger.exception(
+                    "Could not load records from %s",
+                    settings.data_file,
+                )
 
             yield
         finally:
+            await app.state.llm_gateway.close()
             await engine.dispose()
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
-    app.dependency_overrides[get_settings] = lambda: settings
-
-    app.middleware("http")(request_id_middleware)
-
-    app.include_router(health.router)
-    app.include_router(documents.router)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(
         request: Request,
         exc: StarletteHTTPException,
-    ) -> JSONResponse:
-        title = "Not Found" if exc.status_code == 404 else "HTTP Error"
-
+    ):
         return JSONResponse(
             status_code=exc.status_code,
-            media_type="application/problem+json",
             content={
                 "type": "about:blank",
-                "title": title,
+                "title": "HTTP Error",
                 "status": exc.status_code,
                 "detail": exc.detail,
-                "request_id": request.state.request_id,
             },
+            media_type="application/problem+json",
+            headers=exc.headers,
         )
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
         request: Request,
         exc: RequestValidationError,
-    ) -> JSONResponse:
-        errors = [
-            {
-                "field": ".".join(str(part) for part in error["loc"]),
-                "message": error["msg"],
-            }
-            for error in exc.errors()
-        ]
-
+    ):
         return JSONResponse(
             status_code=422,
-            media_type="application/problem+json",
             content={
                 "type": "about:blank",
-                "title": "Unprocessable Entity",
+                "title": "Validation Error",
                 "status": 422,
-                "errors": errors,
-                "request_id": request.state.request_id,
+                "detail": exc.errors(),
             },
+            media_type="application/problem+json",
         )
+
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.include_router(llm.router)
+    app.include_router(documents.router)
+    app.include_router(health.router)
+
+    app.middleware("http")(request_id_middleware)
 
     return app
