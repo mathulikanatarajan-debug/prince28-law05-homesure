@@ -1,4 +1,4 @@
-"""Compare HomeSure classifier prompt versions against a JSONL testset."""
+"""Evaluate all 20 questions using HomeSure classifier prompts V1, V2, and V3."""
 
 import argparse
 import asyncio
@@ -7,14 +7,17 @@ from pathlib import Path
 
 from homesure.config import get_settings
 from homesure.llm.gateway import LLMGateway
-from homesure.llm.prompts import list_versions, load_prompt
+from homesure.llm.prompts import load_prompt
 
 ROOT = Path(__file__).resolve().parents[1]
 DATASET = ROOT / "eval" / "prompt_testset.jsonl"
-CACHE_DIR = ROOT / "eval" / "cache"
 RESULTS_DIR = ROOT / "eval" / "results"
 
 LABELS = {"docs", "personal", "off_topic"}
+
+VERSIONS_TO_TEST = [1, 2, 3]
+QUESTIONS_TO_TEST = 20
+MAX_TOKENS = 1024
 
 
 def load_dataset() -> list[dict]:
@@ -41,75 +44,107 @@ async def evaluate_version(
     rows: list[dict],
     delay: float,
 ) -> dict:
-    """Evaluate one prompt version against all dataset questions."""
+    """Evaluate one prompt version against the selected questions."""
     prompt = load_prompt("classify", version)
     results = []
 
     for row in rows:
-        cache_path = CACHE_DIR / (f"v{version}_question_{row['id']}.json")
+        question = row["question"]
 
-        if cache_path.exists():
-            result = json.loads(cache_path.read_text(encoding="utf-8"))
-            print(f"V{version} Q{row['id']}: cached")
+        print("\n" + "=" * 70)
+        print(f"V{version} - QUESTION Q{row['id']}")
+        print("=" * 70)
+        print(f"Question: {question}")
+        print(f"Expected: {row['expected']}")
 
-        else:
-            messages = [
-                {
-                    "role": "system",
-                    "content": prompt.replace("{question}", row["question"]),
-                }
-            ]
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": question},
+        ]
 
-            try:
-                response = await gateway.generate(
-                    messages=messages,
-                    temperature=0,
-                    max_tokens=256,
-                    purpose="classify",
-                    prompt_version=str(version),
-                )
+        try:
+            response = await gateway.generate(
+                messages=messages,
+                temperature=0,
+                max_tokens=MAX_TOKENS,
+                purpose="classify",
+                prompt_version=str(version),
+            )
 
-                prediction = response["choices"][0]["message"]["content"]
-                prediction = prediction.strip().lower()
+            choices = response.get("choices") or []
 
-                if prediction not in LABELS:
-                    prediction = "invalid"
+            if not choices:
+                raw_prediction = ""
+                finish_reason = None
+            else:
+                choice = choices[0]
+                message = choice.get("message") or {}
+                raw_prediction = message.get("content") or ""
+                finish_reason = choice.get("finish_reason")
 
-                result = {
-                    "id": row["id"],
-                    "expected": row["expected"],
-                    "predicted": prediction,
-                    "correct": prediction == row["expected"],
-                    "error": None,
-                }
+            prediction = raw_prediction.strip().lower()
 
-            except Exception as exc:
-                result = {
-                    "id": row["id"],
-                    "expected": row["expected"],
-                    "predicted": "error",
-                    "correct": False,
-                    "error": str(exc),
-                }
+            if prediction not in LABELS:
+                prediction = "invalid"
 
-            # Cache only successful API responses.
-            if result["error"] is None:
-                cache_path.write_text(
-                    json.dumps(result, indent=2),
-                    encoding="utf-8",
-                )
+            response_error = None
 
-            print(f"V{version} Q{row['id']}: {result['predicted']}")
-            await asyncio.sleep(delay)
+            if not raw_prediction.strip():
+                response_error = "Provider returned empty content"
+            elif prediction == "invalid":
+                response_error = "Invalid classification label"
+
+            result = {
+                "id": row["id"],
+                "question": question,
+                "expected": row["expected"],
+                "raw_prediction": raw_prediction,
+                "predicted": prediction,
+                "correct": prediction == row["expected"],
+                "error": response_error,
+                "provider": response.get("provider"),
+                "finish_reason": finish_reason,
+            }
+
+        except Exception as exc:
+            result = {
+                "id": row["id"],
+                "question": question,
+                "expected": row["expected"],
+                "raw_prediction": None,
+                "predicted": "error",
+                "correct": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "provider": None,
+                "finish_reason": None,
+            }
+
+        status = "PASS" if result["correct"] else "FAIL"
+
+        print(f"Predicted: {result['predicted']}")
+        print(f"Status: {status}")
+
+        if result["error"]:
+            print(f"Error: {result['error']}")
+
+        if result["provider"]:
+            print(f"Provider: {result['provider']}")
+
+        if result["finish_reason"]:
+            print(f"Finish reason: {result['finish_reason']}")
 
         results.append(result)
+        await asyncio.sleep(delay)
 
-    correct = sum(item["correct"] for item in results)
     total = len(results)
+    correct = sum(item["correct"] for item in results)
+    successful = sum(item["error"] is None for item in results)
 
     return {
         "version": version,
         "total": total,
+        "successful_responses": successful,
+        "response_errors": total - successful,
         "correct": correct,
         "accuracy_percent": (round(correct / total * 100, 2) if total else 0),
         "results": results,
@@ -117,19 +152,26 @@ async def evaluate_version(
 
 
 async def main():
-    """Run prompt evaluation."""
+    """Run classifier evaluations for V1, V2, and V3."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--delay", type=float, default=2.0)
+    parser.add_argument("--delay", type=float, default=0)
     args = parser.parse_args()
 
     if args.delay < 0:
         parser.error("--delay must be zero or greater")
 
-    rows = load_dataset()
-    versions = list_versions("classify")
+    all_rows = load_dataset()
+    rows = all_rows[:QUESTIONS_TO_TEST]
 
-    print(f"Dataset questions: {len(rows)}")
+    if len(rows) != QUESTIONS_TO_TEST:
+        raise ValueError(
+            f"Expected {QUESTIONS_TO_TEST} questions, but dataset contains only {len(rows)}."
+        )
+
+    versions = VERSIONS_TO_TEST
+
+    print(f"Dataset questions selected: {len(rows)}")
     print(f"Prompt versions: {versions}")
 
     if args.dry_run:
@@ -139,10 +181,6 @@ async def main():
         print("Dry run passed. No API calls were made.")
         return
 
-    if not versions:
-        raise RuntimeError("No classifier prompt versions found.")
-
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
     settings = get_settings()
@@ -165,25 +203,33 @@ async def main():
                 args.delay,
             )
 
-            summaries.append(summary)
-
-            output_path = RESULTS_DIR / f"classify_v{version}.json"
+            output_path = RESULTS_DIR / f"classify_v{version}_comparison.json"
 
             output_path.write_text(
-                json.dumps(summary, indent=2),
+                json.dumps(summary, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
 
-            print(
-                f"V{version}: {summary['correct']}/"
-                f"{summary['total']} "
-                f"({summary['accuracy_percent']}%)"
-            )
+            summaries.append(summary)
 
-        print("\nFINAL COMPARISON")
+            print(f"\nV{version} SUMMARY")
+            print(f"Correct: {summary['correct']}/{summary['total']}")
+            print(f"Successful responses: {summary['successful_responses']}")
+            print(f"Response errors: {summary['response_errors']}")
+            print(f"Accuracy: {summary['accuracy_percent']}%")
+            print(f"Result saved: {output_path}")
+
+        print("\n" + "=" * 70)
+        print("FINAL EVALUATION SUMMARY")
+        print("=" * 70)
 
         for summary in summaries:
-            print(f"V{summary['version']}: {summary['accuracy_percent']}% accuracy")
+            print(
+                f"V{summary['version']}: "
+                f"{summary['correct']}/{summary['total']} "
+                f"({summary['accuracy_percent']}%) | "
+                f"Errors: {summary['response_errors']}"
+            )
 
     finally:
         await gateway.close()
