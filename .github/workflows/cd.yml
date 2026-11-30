@@ -35,6 +35,7 @@ jobs:
 
       - name: Run database migrations
         env:
+          APP_ENV: production
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: uv run alembic upgrade head
 
