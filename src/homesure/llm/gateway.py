@@ -80,6 +80,9 @@ class LLMGateway:
         messages: list[dict],
         temperature: float = 0.2,
         max_tokens: int = 1024,
+        purpose: str = "chat",
+        prompt_version: str | None = None,
+        response_format: dict | None = None,
     ) -> dict:
         """Generate a response, trying the fallback provider if needed."""
         self.usage["requests"] += 1
@@ -92,18 +95,23 @@ class LLMGateway:
 
             for attempt in range(2):
                 try:
+                    payload = {
+                        "model": provider["model"],
+                        "messages": messages,
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                    }
+
+                    if response_format is not None:
+                        payload["response_format"] = response_format
+
                     response = await self.client.post(
                         f"{provider['base_url'].rstrip('/')}/chat/completions",
                         headers={
                             "Authorization": f"Bearer {provider['key']}",
                             "Content-Type": "application/json",
                         },
-                        json={
-                            "model": provider["model"],
-                            "messages": messages,
-                            "temperature": temperature,
-                            "max_tokens": max_tokens,
-                        },
+                        json=payload,
                     )
                     response.raise_for_status()
                     result = response.json()
@@ -164,6 +172,7 @@ class LLMGateway:
                             continue
 
                         data = line[5:].strip()
+
                         if data == "[DONE]":
                             breaker.record_success()
                             self.usage["successful_requests"] += 1
@@ -172,8 +181,10 @@ class LLMGateway:
                         try:
                             chunk = json.loads(data)
                             content = chunk.get("choices", [{}])[0].get("delta", {}).get("content")
+
                             if content:
                                 yield content
+
                         except (ValueError, IndexError, KeyError):
                             continue
 
