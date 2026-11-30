@@ -85,12 +85,29 @@ def test_chat_endpoint(client):
 
 
 def test_usage_endpoint(client):
-    client.app.state.llm_gateway = FakeLLM()
+    from homesure.api.deps import get_db_session
+
+    class FakeResult:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return []
+
+    class TestDBSession:
+        async def execute(self, statement):
+            return FakeResult()
+
+    async def fake_db_session():
+        yield TestDBSession()
+
+    client.app.dependency_overrides[get_db_session] = fake_db_session
 
     response = client.get("/v1/usage")
 
     assert response.status_code == 200
-    assert response.json()["requests"] == 1
+    assert response.json()["pricing"] == "free-tier"
+    assert response.json()["cost_inr"] == 0
 
 
 def test_stream_chat_endpoint(client):

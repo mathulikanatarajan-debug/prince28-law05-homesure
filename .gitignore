@@ -22,3 +22,7 @@ data/raw/
 
 test-output.txt
 unit-errors.txt
+
+# Prompt evaluation outputs
+eval/cache/
+eval/results/
